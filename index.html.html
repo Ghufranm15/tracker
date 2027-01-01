@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>USD Earnings Tracker</title>
+<script src="https://accounts.google.com/gsi/client" async onload="start()"></script>
+<style>
+:root{--ink:#12352f;--paper:#f3f7f4;--card:#fff;--line:#bfd3c9;--go:#0f7a55;--out:#a8432a}
+*{box-sizing:border-box}
+body{margin:0;background:var(--paper);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+main{max-width:760px;margin:auto;padding:20px}
+h1{font:600 1.5rem Georgia,serif;border-bottom:3px double var(--ink);padding-bottom:8px}
+h2{font:600 1.15rem Georgia,serif;margin:28px 0 8px}
+.balance{font:600 2.8rem Georgia,serif}
+input,select,button{font:inherit;padding:9px;border:1px solid var(--line);border-radius:4px;background:var(--card);color:var(--ink)}
+button{background:var(--go);border-color:var(--go);color:#fff;cursor:pointer}
+button.alt{background:var(--out);border-color:var(--out)}
+button:disabled{opacity:.5}
+.row{display:flex;flex-wrap:wrap;gap:8px;margin:8px 0}
+.scroll{overflow-x:auto;background:var(--card);border:1px solid var(--line)}
+table{border-collapse:collapse;width:100%;font-size:.9rem}
+th,td{padding:7px 10px;border-bottom:1px solid var(--line);text-align:left;white-space:nowrap}
+#msg{min-height:1.5em;color:var(--out)}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main>
+<h1>USD Earnings Tracker</h1>
+<div id="signin"></div>
+<p id="msg" role="status"></p>
+
+<section id="app" hidden>
+  <div class="row"><span id="who"></span><button id="refresh">Refresh</button><button class="alt" id="logout">Sign out</button></div>
+  <div class="balance" id="usd"></div>
+  <div id="pkr"></div>
+  <p id="totals"></p>
+  <h2>New entry</h2>
+  <div class="row">
+    <input id="amount" type="number" min="0.01" step="0.01" placeholder="Amount in USD" aria-label="Amount in USD">
+    <input id="note" maxlength="500" placeholder="Note (optional)" aria-label="Note">
+    <button id="earn">Add earning</button>
+    <button class="alt" id="take">Record withdrawal</button>
+  </div>
+  <h2>History (latest 100)</h2><div class="scroll" id="history"></div>
+  <h2>Monthly report</h2>
+  <div class="row"><input type="month" id="month" aria-label="Month"><select id="person" aria-label="User" hidden></select><button id="report">Show report</button></div>
+  <div id="summary"></div><div class="scroll" id="rows"></div>
+  <div id="admin" hidden>
+    <h2>Admin: users</h2>
+    <div class="row"><input id="newEmail" type="email" placeholder="Email to add" aria-label="Email to add"><button id="add">Add user</button></div>
+    <div class="scroll" id="users"></div>
+  </div>
+</section>
+</main>
+
+<script>
+// App settings
+const CLIENT_ID = '1022857577555-b558n2flls352i2k23n0tav6berdu2pg.apps.googleusercontent.com';
+const API_URL = 'https://script.google.com/macros/s/AKfycbwk8w92xQji0S4SgzX8mLz34BXghM2SnXjDfsqxCkO44tFO8aEuR0R-ELnWtf1Rfjxt/exec';
+
+const $ = id => document.getElementById(id);
+const money = n => '$' + Number(n).toFixed(2);
+const rupees = n => 'PKR ' + Number(n).toLocaleString('en-PK', {maximumFractionDigits: 2});
+const day = d => new Date(d).toLocaleDateString();
+let token = '', me = null;
+
+function start() {
+  google.accounts.id.initialize({client_id: CLIENT_ID, callback: signedIn});
+  google.accounts.id.renderButton($('signin'), {theme: 'outline', size: 'large'});
+}
+
+async function api(action, ...args) {
+  const res = await fetch(API_URL, {
+    method: 'POST',
+    headers: {'Content-Type': 'text/plain;charset=utf-8'},
+    body: JSON.stringify({action, token, args})
+  });
+  const out = await res.json();
+  if (!out.ok) throw new Error(out.error);
+  return out.data;
+}
+
+// Runs a task, blocks double clicks and shows any error.
+async function run(task) {
+  const buttons = document.querySelectorAll('button');
+  buttons.forEach(b => b.disabled = true);
+  $('msg').textContent = 'Please wait...';
+  try { await task(); $('msg').textContent = ''; }
+  catch (e) { $('msg').textContent = e.message; }
+  buttons.forEach(b => b.disabled = false);
+}
+
+// Builds tables with textContent so notes can never run as code.
+function table(box, heads, rows) {
+  const t = document.createElement('table');
+  [heads, ...rows].forEach((row, i) => {
+    const tr = t.insertRow();
+    row.forEach(v => {
+      const cell = document.createElement(i ? 'td' : 'th');
+      v instanceof Node ? cell.append(v) : cell.textContent = v;
+      tr.append(cell);
+    });
+  });
+  $(box).replaceChildren(t);
+}
+
+const entries = list => list.map(x => [day(x.createdAt), x.type, money(x.amountUSD), rupees(x.amountPKRAtEntry), x.note]);
+const HEADS = ['Date', 'Type', 'USD', 'PKR then', 'Note'];
+
+function signedIn(response) {
+  token = response.credential;
+  run(async () => {
+    me = await api('checkAccess');
+    if (me.status !== 'ACTIVE') throw new Error(me.message);
+    await load();
+    $('signin').hidden = true;
+    $('app').hidden = false;
+  });
+}
+
+async function load() {
+  const d = await api('getDashboard');
+  $('who').textContent = d.email;
+  $('usd').textContent = money(d.balanceUSD);
+  $('pkr').textContent = rupees(d.balancePKR) + ' at ' + d.currentRate.toFixed(2) + ' per dollar';
+  $('totals').textContent = 'Earned ' + money(d.totalEarned) + ', withdrawn ' + money(d.totalWithdrawn);
+  table('history', HEADS, entries(d.transactions));
+  $('summary').textContent = '';
+  $('rows').replaceChildren();
+  if (d.role === 'ADMIN') await loadAdmin();
+}
+
+async function loadAdmin() {
+  const data = await api('adminGetOverview');
+  $('admin').hidden = $('person').hidden = false;
+  const chosen = $('person').value || me.email;
+  $('person').replaceChildren(...data.users.map(u => new Option(u.email, u.email)));
+  $('person').value = chosen;
+  table('users', ['Email', 'Status', 'Earned', 'Withdrawn', 'Balance', 'Action'], data.users.map(u => {
+    let action = '';
+    if (u.role !== 'ADMIN') {
+      const next = u.status === 'ACTIVE' ? 'SUSPENDED' : 'ACTIVE';
+      action = document.createElement('button');
+      action.textContent = next === 'ACTIVE' ? 'Approve' : 'Suspend';
+      action.onclick = () => run(async () => {
+        await api('adminSetUserStatus', u.email, next);
+        await loadAdmin();
+      });
+    }
+    return [u.email, u.status, money(u.totalEarned), money(u.totalWithdrawn), money(u.balanceUSD), action];
+  }));
+}
+
+function save(action) {
+  run(async () => {
+    await api(action, Number($('amount').value), $('note').value);
+    $('amount').value = $('note').value = '';
+    await load();
+  });
+}
+
+$('earn').onclick = () => save('addEarning');
+$('take').onclick = () => save('withdraw');
+$('refresh').onclick = () => run(load);
+$('logout').onclick = () => location.reload();
+$('add').onclick = () => run(async () => {
+  await api('adminAddUser', $('newEmail').value);
+  $('newEmail').value = '';
+  await loadAdmin();
+});
+$('report').onclick = () => run(async () => {
+  const [year, month] = $('month').value.split('-').map(Number);
+  if (!month) throw new Error('Choose a month first.');
+  const r = me.role === 'ADMIN'
+    ? await api('adminGetUserReport', $('person').value, month, year)
+    : await api('getMonthlyReport', month, year);
+  $('summary').textContent = r.email + ': earned ' + money(r.grossEarningsUSD) +
+    ', withdrawn ' + money(r.withdrawalsUSD) + ', net change ' + money(r.netChangeUSD);
+  table('rows', HEADS, entries(r.transactions));
+});
+</script>
+</body>
+</html>
